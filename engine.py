@@ -941,9 +941,49 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
+    def _wait_composer_ready(self, page: CDP, timeout: float = 30.0,
+                             require_empty: bool = True) -> tuple[bool, str]:
+        """[HARDENED fork] Poll until the muse.ai composer is genuinely usable:
+        document complete, textarea present + enabled, React hydrated,
+        no 'Connecting...', and (for a fresh thread) zero chat bubbles.
+        Returns (ready, last_state) — never raises, so callers can retry
+        navigation once and then raise a precise error instead of racing
+        ahead into _send and failing with a misleading 'input box' error."""
+        deadline = time.time() + timeout
+        last = "timeout"
+        while time.time() < deadline:
+            try:
+                last = page.js("""(function(requireEmpty){
+                    if (document.readyState !== 'complete') return 'loading';
+                    var ta = document.querySelector('textarea');
+                    if (!ta) return 'no-ta';
+                    if (ta.disabled) return 'input-disabled';
+                    var h = document.querySelector('[data-hatch-shell-hydration-state]');
+                    if (h && h.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
+                    var b = document.body ? (document.body.innerText || '') : '';
+                    if (b.indexOf('Connecting...') !== -1) return 'connecting';
+                    if (requireEmpty) {
+                        var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+                        if (scope && scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length > 0) return 'has-bubbles';
+                    }
+                    return 'ready';
+                })(%s)""" % ("true" if require_empty else "false"))
+                if last == "ready":
+                    return True, last
+            except Exception:  # noqa: BLE001 - page may be mid-navigation
+                last = "js-error"
+            time.sleep(0.2)
+        return False, last
+
     def reset_thread(self, for_chat: bool = False):
         """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
-        对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
+        对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。
+        [HARDENED fork] Navigasi + kesiapan composer kini DIVERIFIKASI:
+        tunggu sampai 30 dtk, navigasi ulang sekali bila belum siap, dan
+        raise error yang jelas bila tetap belum siap — jangan diam-diam
+        lanjut ke _send (dulu: best-effort 10 dtk + ws 12 dtk yang
+        hasilnya diabaikan, sehingga _send balapan dengan halaman yang
+        belum hydrate dan gagal '找不到聊天输入框' dalam ~10 dtk)."""
         if not self.page:
             return
         try:
@@ -971,31 +1011,44 @@ class MuseEngine:
             if needs_nav == "new" and self._spa_new_thread():
                 return
             if needs_nav:
-                self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
-                t_end = time.time() + 10.0
-                while time.time() < t_end:
-                    time.sleep(0.08)
-                    ready = self.page.js("""(function(){
-                        return document.readyState === 'complete'
-                            && !!document.querySelector('textarea')
-                            && document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length === 0;
-                    })()""")
-                    if ready:
-                        break
-                self._wait_ws_ready(self.page, timeout=12.0)
-        except Exception:
-            pass
+                ready, last = self._ensure_fresh_thread()
+                if not ready:
+                    raise MuseGenerationError(
+                        "reset_thread: composer muse.ai tidak siap setelah navigasi "
+                        "2x (state terakhir: %s) — halaman lambat/belum hydrate; "
+                        "coba lagi beberapa menit lagi" % last)
+        except MuseGenerationError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("reset_thread gagal memeriksa halaman: %s", e)
+            raise MuseGenerationError(
+                "reset_thread: tidak bisa memverifikasi halaman muse.ai (%s); "
+                "batalkan sebelum kirim agar tidak gagal 'input box'" % e) from e
+
+    def _ensure_fresh_thread(self) -> tuple[bool, str]:
+        """[HARDENED fork] Navigasi ke /thread/new lalu verifikasi composer
+        siap sampai 30 dtk; bila belum siap, navigasi ulang SEKALI dan
+        verifikasi lagi sampai 30 dtk. Kembalikan (ready, last_state)."""
+        for attempt in (1, 2):
+            self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+            ready, last = self._wait_composer_ready(self.page, timeout=30.0)
+            if ready and self._wait_ws_ready(self.page, timeout=12.0):
+                return True, "ready"
+            if ready:
+                last = "ws-not-ready"
+            log.info("fresh-thread attempt %d belum siap (state: %s)", attempt, last)
+        return False, last
 
     def _spa_new_thread(self) -> bool:
         """Thread baru lewat router Next.js muse (~1 dtk) tanpa memuat ulang halaman (~8-14 dtk di HP)."""
         try:
             if self.page.js("(function(){try{window.next.router.push('/thread/new');return true}catch(e){return false}})()") is not True:
                 return False
-            t_end = time.time() + 5.0
+            t_end = time.time() + 10.0
             while time.time() < t_end:
                 if self.page.js("location.pathname === '/thread/new' && !!document.querySelector('textarea')"
                                 " && document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]').length === 0"):
-                    return self._wait_ws_ready(self.page, timeout=5.0)
+                    return self._wait_ws_ready(self.page, timeout=10.0)
                 time.sleep(0.08)
         except Exception:  # noqa: BLE001 - cadangan: muat ulang halaman
             pass
@@ -1399,6 +1452,18 @@ class MuseEngine:
     )
 
     def _send(self, prompt: str):
+        # [HARDENED fork] Jangan langsung gagal bila textarea belum muncul:
+        # halaman bisa masih hydrate setelah reset_thread. Poll sampai 20 dtk.
+        ta_deadline = time.time() + 20.0
+        while time.time() < ta_deadline:
+            try:
+                if self.page.js("!!document.querySelector('textarea')"):
+                    break
+            except Exception:  # noqa: BLE001 - page may be mid-navigation
+                pass
+            time.sleep(0.2)
+        else:
+            raise MuseGenerationError("找不到聊天输入框")
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
